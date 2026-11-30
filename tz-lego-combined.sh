@@ -6,7 +6,7 @@ function config_set() {
     local key="$1" val="$2" tmp
     tmp=$(mktemp)
     grep -v "^${key}=" "$CONFIG" 2>/dev/null > "$tmp" || true
-    printf '%s=%s\n' "$key" "$val" >> "$tmp"
+    printf '%s=%q\n' "$key" "$val" >> "$tmp"
     mv "$tmp" "$CONFIG" && chmod 600 "$CONFIG"
 }
 function cred_set() {
@@ -397,7 +397,8 @@ NOTIFY_EOF
     fi
     # Regenerate renewal.sh if it predates notification support or the PATH export
     if ! grep -q "NOTIFY=" /etc/tz-bot/scripts/renewal.sh 2>/dev/null || \
-       ! grep -q "^export PATH=" /etc/tz-bot/scripts/renewal.sh 2>/dev/null; then
+       ! grep -q "^export PATH=" /etc/tz-bot/scripts/renewal.sh 2>/dev/null || \
+       ! grep -q "xargs -n1 printf" /etc/tz-bot/scripts/renewal.sh 2>/dev/null; then
         rm -f /etc/tz-bot/scripts/renewal.sh
     fi
     if ! [ -e "/etc/tz-bot/scripts/renewal.sh" ]; then
@@ -436,7 +437,9 @@ run_cmd() {
     fi
     local domain cert_path cert_domain cert_file log_excerpt
     domain=$(echo "$cmd"    | grep -o -- '--domains [^ ]*' | head -1 | awk '{print $2}')
-    cert_path=$(echo "$cmd" | grep -o -- '--path [^ ]*'    | head -1 | awk '{print $2}')
+    # xargs understands the quoting/backslash-escapes used in the stored line,
+    # so a path containing spaces comes back as a single value.
+    cert_path=$(printf '%s\n' "$cmd" | xargs -n1 printf '%s\n' 2>/dev/null | awk 'p{print; exit} $0=="--path"{p=1}')
     cert_domain="${domain//\*./_.}"
     cert_file="${cert_path}/certificates/${cert_domain}.crt"
     if bash -c "$cmd"; then
@@ -884,7 +887,6 @@ function path_selection() {
         if yn_prompt "Continue with selected path?"; then
             config_set "cert_path" "$custom_path"
             . "$CONFIG"
-            path_var="--path $cert_path"
             break
         fi
     done
@@ -918,7 +920,6 @@ function var_definition() {
         path_selection
     else
         echo -e "\nUsing default path for certificate storage: $cert_path"
-        path_var="--path $cert_path"
     fi
     ordering
 }
@@ -1145,7 +1146,9 @@ function ordering() {
         deploy_hook_var="--deploy-hook=sudo /etc/tz-bot/scripts/renewal_hook.sh"
         deploy_hook_var_stored="--deploy-hook='sudo /etc/tz-bot/scripts/renewal_hook.sh'"
     fi
-    local lego_cmd=($lego_var $registration $val_var $path_var $eab $domain_var)
+    local lego_cmd=($lego_var $registration $val_var)
+    lego_cmd+=(--path "$cert_path")
+    lego_cmd+=($eab $domain_var)
     lego_cmd+=("$deploy_hook_var")
     local cert_domain="${domain//\*./_.}"
     local cert_file="${cert_path}/certificates/${cert_domain}.crt"
@@ -1163,7 +1166,9 @@ function ordering() {
         if sudo grep -qF -- "--domains $domain" "/etc/tz-bot/scripts/renewal_list"; then
             echo "Renewal for $domain already exists in renewal list. Skipping addition."
         else
-            local lego_cmd_renew=($lego_var $registration $val_var $path_var $eab $domain_renew_var)
+            local lego_cmd_renew=($lego_var $registration $val_var)
+            lego_cmd_renew+=(--path "$(printf '%q' "$cert_path")")
+            lego_cmd_renew+=($eab $domain_renew_var)
             lego_cmd_renew+=("$deploy_hook_var_stored")
             echo "Updating renewal list at: /etc/tz-bot/scripts/renewal_list"
             echo "sudo ${lego_cmd_renew[*]}" >> /etc/tz-bot/scripts/renewal_list
