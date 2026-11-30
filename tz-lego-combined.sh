@@ -174,7 +174,7 @@ function migrate_renewal_list() {
     (( cleaned > 0 )) && echo "Legacy cleanup: $cleaned obsolete file(s) removed."
 }
 function upkeep() {
-    local_version="2.0.5"
+    local_version="2.0.6"
     if [ "$(id -u)" -ne 0 ]; then
         echo 'This script must be run by root' >&2
         exit 1
