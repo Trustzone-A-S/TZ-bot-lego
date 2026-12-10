@@ -173,8 +173,18 @@ function migrate_renewal_list() {
     done
     (( cleaned > 0 )) && echo "Legacy cleanup: $cleaned obsolete file(s) removed."
 }
+function migrate_key_type() {
+    local list="/etc/tz-bot/scripts/renewal_list"
+    [[ -f "$list" ]] || return 0
+    local count
+    count=$(grep -cE -- '--key-type[ =]rsa2048' "$list")
+    if (( count > 0 )); then
+        sed -i.bak -E 's/(--key-type[ =])rsa2048/\1rsa4096/g' "$list" && chmod 600 "$list"
+        echo "Key type migration: $count renewal(s) updated from rsa2048 to rsa4096."
+    fi
+}
 function upkeep() {
-    local_version="2.0.6"
+    local_version="2.0.7"
     if [ "$(id -u)" -ne 0 ]; then
         echo 'This script must be run by root' >&2
         exit 1
@@ -300,6 +310,7 @@ function upkeep() {
     # Run migration unconditionally — handles any leftover v1 files regardless
     # of whether lego was just upgraded or was already at v5.
     migrate_renewal_list
+    migrate_key_type
     # Regenerate notify.sh if it predates --show-error (no curl error detail on failure)
     if ! grep -q "show-error" /etc/tz-bot/scripts/notify.sh 2>/dev/null; then
         rm -f /etc/tz-bot/scripts/notify.sh
@@ -794,9 +805,7 @@ function dns_full() {
     done
 }
 function migrate_account_key() {
-    . "$CONFIG"
-    local base_path="${cert_path:-/etc/tz-bot/certs}"
-    base_path="${base_path%/}"
+    local base_path="/etc/tz-bot/certs"
     local legacy_key_src="$base_path/accounts/emea.acme.atlas.globalsign.com/test123@test.com/test123@test.com.key"
     local legacy_key_dst="$base_path/accounts/emea.acme.atlas.globalsign.com/noemail@example.com/noemail@example.com.key"
     local legacy_json_src="$base_path/accounts/emea.acme.atlas.globalsign.com/test123@test.com/account.json"
@@ -822,8 +831,7 @@ function migrate_account_key() {
     fi
 }
 function reset_account() {
-    . "$CONFIG"
-    local base_path="${cert_path:-/etc/tz-bot/certs}"
+    local base_path="/etc/tz-bot/certs"
     if yn_prompt "Use a different lego path than $base_path?"; then
         read -p "Please enter the path: " base_path
     fi
@@ -885,8 +893,9 @@ function path_selection() {
         fi
         echo -e "\nCustom path selected: $custom_path"
         if yn_prompt "Continue with selected path?"; then
-            config_set "cert_path" "$custom_path"
-            . "$CONFIG"
+            # Only used for this order; it is stored in the renewal entry (--path),
+            # not in the config, so it never changes the default for later orders.
+            cert_path="$custom_path"
             break
         fi
     done
@@ -894,6 +903,8 @@ function path_selection() {
 function var_definition() {
     . "$CONFIG"
     . "$CREDS"
+    # Orders always default to /etc/tz-bot/certs, regardless of earlier custom paths.
+    cert_path="/etc/tz-bot/certs"
     registration="--server=$selected_ca -a"
     eab="--eab --eab.kid ${eab_kid:?} --eab.hmac ${eab_hmac:?}"
     IFS=',' read -r -a domain_array <<< "$domain"
@@ -912,8 +923,8 @@ function var_definition() {
     done
     domain_args="${domain_args# }"
     domain_renew_args="${domain_renew_args# }"
-    domain_var="$domain_args --key-type rsa2048"
-    domain_renew_var="$domain_renew_args --key-type rsa2048"
+    domain_var="$domain_args --key-type rsa4096"
+    domain_renew_var="$domain_renew_args --key-type rsa4096"
     renewal="no"
     echo
     if yn_prompt "Do you want to specify where the certificate is saved?"; then
@@ -1163,11 +1174,14 @@ function ordering() {
     fi
     if [[ $renewal == yes ]]; then
         echo -e "\nChecking for existing renewal"
-        if sudo grep -qF -- "--domains $domain" "/etc/tz-bot/scripts/renewal_list"; then
-            echo "Renewal for $domain already exists in renewal list. Skipping addition."
+        local cert_path_q
+        cert_path_q="$(printf '%q' "$cert_path")"
+        # A renewal is unique per domain AND storage path, so the same domain can be kept in several places.
+        if sudo grep -F -- "--domains $domain" "/etc/tz-bot/scripts/renewal_list" | grep -qF -- "--path $cert_path_q "; then
+            echo "Renewal for $domain at $cert_path already exists in renewal list. Skipping addition."
         else
             local lego_cmd_renew=($lego_var $registration $val_var)
-            lego_cmd_renew+=(--path "$(printf '%q' "$cert_path")")
+            lego_cmd_renew+=(--path "$cert_path_q")
             lego_cmd_renew+=($eab $domain_renew_var)
             lego_cmd_renew+=("$deploy_hook_var_stored")
             echo "Updating renewal list at: /etc/tz-bot/scripts/renewal_list"
